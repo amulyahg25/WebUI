@@ -29,9 +29,9 @@
 		getKnowledgeById,
 		getKnowledgeBases,
 		removeFileFromKnowledgeById,
-		resetKnowledgeById,
 		updateFileFromKnowledgeById,
-		updateKnowledgeById
+		updateKnowledgeById,
+		syncFileToKnowledgeById
 	} from '$lib/apis/knowledge';
 	import { blobToFile } from '$lib/utils';
 
@@ -78,6 +78,8 @@
 	let showAccessControlModal = false;
 
 	let inputFiles = null;
+	let syncMode = false;
+	let syncCollectedNames: Set<string> = new Set();
 
 	let filteredItems = [];
 	$: if (knowledge && knowledge.files) {
@@ -128,6 +130,16 @@
 
 	const uploadFileHandler = async (file) => {
 		console.log(file);
+		// When syncing a directory, remember each file's relative name used on upload.
+		if (syncMode) {
+			try {
+				// Track only base names to match server-side storage
+				const baseName = file.name?.split(/[\\/]/).pop() ?? file.name;
+				syncCollectedNames.add(baseName);
+			} catch (_) {
+				// no-op
+			}
+		}
 
 		const tempItemId = uuidv4();
 		const fileItem = {
@@ -193,14 +205,17 @@
 					delete item.itemId;
 					return item;
 				});
-
 				if (uploadedFile.error) {
 					console.warn('File upload warning:', uploadedFile.error);
 					toast.warning(uploadedFile.error);
 					knowledge.files = knowledge.files.filter((file) => file.id !== uploadedFile.id);
 				} else {
-					await addFileHandler(uploadedFile.id);
-				}
+                    if (syncMode) {
+                        await syncFileHandler(uploadedFile.id);
+                    } else {
+                        await addFileHandler(uploadedFile.id);
+                    }
+                }
 			} else {
 				toast.error($i18n.t('Failed to upload file.'));
 			}
@@ -383,20 +398,35 @@
 
 	// Helper function to maintain file paths within zip
 	const syncDirectoryHandler = async () => {
-		if ((knowledge?.files ?? []).length > 0) {
-			const res = await resetKnowledgeById(localStorage.token, id).catch((e) => {
-				toast.error(`${e}`);
-			});
+		syncMode = true;
+		syncCollectedNames = new Set();
+		try {
+			await uploadDirectoryHandler();
 
-			if (res) {
-				knowledge = res;
-				toast.success($i18n.t('Knowledge reset successfully.'));
+			// After uploading and per-file syncs, remove KB files that are not present in the directory
+			const dirNames = new Set(Array.from(syncCollectedNames));
+			const currentFiles = knowledge?.files ?? [];
+			const toRemove = currentFiles.filter((f) => !dirNames.has(f?.meta?.name ?? f?.filename));
 
-				// Upload directory
-				uploadDirectoryHandler();
+			for (const f of toRemove) {
+				// First remove from knowledge (and KB vectors) but keep file record
+				const updated = await removeFileFromKnowledgeById(localStorage.token, id, f.id, false).catch((e) => {
+					toast.error(`${e}`);
+					return null;
+				});
+				if (updated) {
+					knowledge = updated;
+				}
+
+				// Then delete the actual file (removes per-file vectors and storage)
+				await deleteFileById(localStorage.token, f.id).catch((e) => {
+					console.error(e);
+				});
 			}
-		} else {
-			uploadDirectoryHandler();
+
+			toast.success($i18n.t('Directory sync completed.'));
+		} finally {
+			syncMode = false;
 		}
 	};
 
@@ -413,6 +443,23 @@
 			toast.success($i18n.t('File added successfully.'));
 		} else {
 			toast.error($i18n.t('Failed to add file.'));
+			knowledge.files = knowledge.files.filter((file) => file.id !== fileId);
+		}
+	};
+
+	const syncFileHandler = async (fileId) => {
+		const updatedKnowledge = await syncFileToKnowledgeById(localStorage.token, id, fileId).catch(
+			(e) => {
+				toast.error(`${e}`);
+				return null;
+			}
+		);
+
+		if (updatedKnowledge) {
+			knowledge = updatedKnowledge;
+			toast.success($i18n.t('File synced successfully.'));
+		} else {
+			toast.error($i18n.t('Failed to sync file.'));
 			knowledge.files = knowledge.files.filter((file) => file.id !== fileId);
 		}
 	};
@@ -638,7 +685,7 @@
 <SyncConfirmDialog
 	bind:show={showSyncConfirmModal}
 	message={$i18n.t(
-		'This will reset the knowledge base and sync all files. Do you wish to continue?'
+		'This will sync a directory: new files will be added, modified files updated, and files missing from the selected directory will be removed from the knowledge. Do you wish to continue?'
 	)}
 	on:confirm={() => {
 		syncDirectoryHandler();
