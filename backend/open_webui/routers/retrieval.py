@@ -27,6 +27,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 import tiktoken
 
+from concurrent.futures import ThreadPoolExecutor
 
 from langchain.text_splitter import RecursiveCharacterTextSplitter, TokenTextSplitter
 from langchain_text_splitters import MarkdownHeaderTextSplitter
@@ -1351,7 +1352,7 @@ def save_docs_to_vector_db(
             )
             docs = text_splitter.split_documents(docs)
         elif request.app.state.config.TEXT_SPLITTER == "markdown_header":
-            log.info("Using markdown header text splitter")
+            log.info("Using markdown header text splitter (parallel)")
 
             # Define headers to split on - covering most common markdown header levels
             headers_to_split_on = [
@@ -1368,8 +1369,8 @@ def save_docs_to_vector_db(
                 strip_headers=False,  # Keep headers in content for context
             )
 
-            md_split_docs = []
-            for doc in docs:
+            def process_single_doc_markdown(doc):
+                """Process one document's markdown headers in parallel"""
                 md_header_splits = markdown_splitter.split_text(doc.page_content)
                 text_splitter = RecursiveCharacterTextSplitter(
                     chunk_size=request.app.state.config.CHUNK_SIZE,
@@ -1377,7 +1378,8 @@ def save_docs_to_vector_db(
                     add_start_index=True,
                 )
                 md_header_splits = text_splitter.split_documents(md_header_splits)
-
+    
+                results = []
                 # Convert back to Document objects, preserving original metadata
                 for split_chunk in md_header_splits:
                     headings_list = []
@@ -1388,14 +1390,19 @@ def save_docs_to_vector_db(
                                 split_chunk.metadata[header_meta_key_name]
                             )
 
-                    md_split_docs.append(
+                    results.append(
                         Document(
                             page_content=split_chunk.page_content,
                             metadata={**doc.metadata, "headings": headings_list},
                         )
                     )
-
-            docs = md_split_docs
+                return results
+    
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                doc_chunks = list(executor.map(process_single_doc_markdown, docs))
+    
+            # Flatten results
+            docs = [chunk for doc_results in doc_chunks for chunk in doc_results]
         else:
             raise ValueError(ERROR_MESSAGES.DEFAULT("Invalid text splitter"))
 
